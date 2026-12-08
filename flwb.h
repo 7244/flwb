@@ -105,7 +105,9 @@ struct flwb_t{
 
   uint32_t blocks[block_count][data_per_block];
 
-  uint32_t consume(uintptr_t thread_index){
+  private:
+  template<bool unsafe>
+  uint32_t _consume(uintptr_t thread_index){
     auto& td = thread_data[thread_index];
 
     if(td.block_size_ptr - td.current_block_ptr == 0) do{
@@ -114,7 +116,7 @@ struct flwb_t{
         td.block_size_ptr = td.current_block_ptr + data_per_block;
         break;
       }
-      if constexpr(t_flwb_settings.implement_safe_consume){
+      if constexpr(t_flwb_settings.implement_safe_consume && !unsafe){
         auto p = __atomic_load_n(&ring_full.producer, __ATOMIC_SEQ_CST);
         auto c = __atomic_load_n(&ring_full.consumer, __ATOMIC_SEQ_CST);
         if((int64_t)(p - c) < (int64_t)t_max_threads){
@@ -134,6 +136,27 @@ struct flwb_t{
 
     return *td.block_size_ptr;
   }
+  public:
+
+  uint32_t consume(uintptr_t thread_index){
+    return _consume<false>(thread_index);
+  }
+
+  // this function always does unsafe consume doesn't matter what flwb settings you have.
+  // you can use it whenever you are sure that total consume* did not exceed t_data_amount.
+  uint32_t consume_unsafe(uintptr_t thread_index){
+    return _consume<true>(thread_index);
+  }
+
+  // this function takes your recently used data_index and return old data_index that not used for long time.
+  // it's like produces your data_index and consumes some other data_index that's better to use.
+  // it can be useful in RCU-like (not RCU of course) systems where you dont want to recycle data too fast.
+  uint32_t rotate(uintptr_t thread_index, uint32_t data_index){
+    // well it's kind of funny at the moment since it's not implemented.
+    // but don't worry. it will be implemented in future.
+    return data_index;
+  }
+
   void produce(uintptr_t thread_index, uint32_t data_index){
     auto& td = thread_data[thread_index];
 
