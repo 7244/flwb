@@ -5,10 +5,12 @@
 #include <cstdint>
 #include <new>
 #include <bit>
+#include <type_traits>
 
 struct flwb_settings_t{
   uintptr_t block_total_divisor = 16;
   bool implement_safe_consume = true;
+  bool implement_rotate = false;
 };
 template<
   typename data_t,
@@ -29,7 +31,8 @@ struct flwb_t{
 
   static constexpr auto data_amount = (
     (t_data_amount - 1) / data_per_block +
-    (2 + t_flwb_settings.implement_safe_consume) * t_max_threads - 1 - t_flwb_settings.implement_safe_consume
+    (2 + t_flwb_settings.implement_safe_consume) * t_max_threads - 1 - t_flwb_settings.implement_safe_consume +
+    t_flwb_settings.implement_rotate
   ) * data_per_block;
 
   static constexpr auto block_count = data_amount / data_per_block + t_max_threads * 2 - 1;
@@ -41,11 +44,19 @@ struct flwb_t{
     return a[v % elem_count(a)];
   }
 
-  struct alignas(std::hardware_destructive_interference_size){
+  struct thread_data_default_t{
     uint32_t *current_block_ptr;
-    uint32_t *block_index_ptr[2];
+    uint32_t *block_index_ptrs[2];
     uint32_t *block_size_ptr;
-  }thread_data[t_max_threads];
+  };
+  struct thread_data_rotate_t{
+    uint32_t *block_index_ptrs[2];
+    uint32_t *block_size_ptrs[2];
+  };
+  struct alignas(std::hardware_destructive_interference_size) thread_data_t :
+    std::conditional_t<t_flwb_settings.implement_rotate, thread_data_rotate_t, thread_data_default_t>{};
+
+  thread_data_t thread_data[t_max_threads];
 
   static constexpr auto invalid = (uint32_t)-1;
   static_assert(data_amount < invalid);
@@ -109,32 +120,48 @@ struct flwb_t{
   template<bool unsafe>
   uint32_t _consume(uintptr_t thread_index){
     auto& td = thread_data[thread_index];
-
-    if(td.block_size_ptr - td.current_block_ptr == 0) do{
-      if(td.current_block_ptr != td.block_index_ptr[0]){
-        td.current_block_ptr = td.block_index_ptr[0];
-        td.block_size_ptr = td.current_block_ptr + data_per_block;
-        break;
-      }
-      if constexpr(t_flwb_settings.implement_safe_consume && !unsafe){
-        auto p = __atomic_load_n(&ring_full.producer, __ATOMIC_SEQ_CST);
-        auto c = __atomic_load_n(&ring_full.consumer, __ATOMIC_SEQ_CST);
-        if((int64_t)(p - c) < (int64_t)t_max_threads){
-          return invalid;
+    if constexpr(t_flwb_settings.implement_rotate){
+      if(td.block_size_ptrs[0] == td.block_index_ptrs[0]){
+        if constexpr(t_flwb_settings.implement_safe_consume && !unsafe){
+          auto p = __atomic_load_n(&ring_full.producer, __ATOMIC_SEQ_CST);
+          auto c = __atomic_load_n(&ring_full.consumer, __ATOMIC_SEQ_CST);
+          if((int64_t)(p - c) < (int64_t)t_max_threads){
+            return invalid;
+          }
         }
+        ring_free.produce_unsafe(ring_free_cold_data, uintptr_t(td.block_index_ptrs[0] - *blocks) / data_per_block);
+        td.block_index_ptrs[0] = blocks[ring_full.consume_unsafe(ring_full_cold_data)];
+        td.block_size_ptrs[0] = td.block_index_ptrs[0] + data_per_block;
       }
-      ring_free.produce_unsafe(
-        ring_free_cold_data,
-        uintptr_t(td.block_index_ptr[0] - *blocks) / data_per_block
-      );
-      td.block_index_ptr[0] = blocks[ring_full.consume_unsafe(ring_full_cold_data)];
-      td.current_block_ptr = td.block_index_ptr[0];
-      td.block_size_ptr = td.current_block_ptr + data_per_block;
-    }while(0);
 
-    td.block_size_ptr -= 1;
+      td.block_size_ptrs[0] -= 1;
 
-    return *td.block_size_ptr;
+      return *td.block_size_ptrs[0];
+    }
+    else{
+      if(td.block_size_ptr - td.current_block_ptr == 0) do{
+        if(td.current_block_ptr != td.block_index_ptrs[0]){
+          td.current_block_ptr = td.block_index_ptrs[0];
+          td.block_size_ptr = td.current_block_ptr + data_per_block;
+          break;
+        }
+        if constexpr(t_flwb_settings.implement_safe_consume && !unsafe){
+          auto p = __atomic_load_n(&ring_full.producer, __ATOMIC_SEQ_CST);
+          auto c = __atomic_load_n(&ring_full.consumer, __ATOMIC_SEQ_CST);
+          if((int64_t)(p - c) < (int64_t)t_max_threads){
+            return invalid;
+          }
+        }
+        ring_free.produce_unsafe(ring_free_cold_data, uintptr_t(td.block_index_ptrs[0] - *blocks) / data_per_block);
+        td.block_index_ptrs[0] = blocks[ring_full.consume_unsafe(ring_full_cold_data)];
+        td.current_block_ptr = td.block_index_ptrs[0];
+        td.block_size_ptr = td.current_block_ptr + data_per_block;
+      }while(0);
+
+      td.block_size_ptr -= 1;
+
+      return *td.block_size_ptr;
+    }
   }
   public:
 
@@ -148,36 +175,61 @@ struct flwb_t{
     return _consume<true>(thread_index);
   }
 
-  // this function takes your recently used data_index and return old data_index that not used for long time.
-  // it's like produces your data_index and consumes some other data_index that's better to use.
-  // it can be useful in RCU-like (not RCU of course) systems where you dont want to recycle data too fast.
-  uint32_t rotate(uintptr_t thread_index, uint32_t data_index){
-    // well it's kind of funny at the moment since it's not implemented.
-    // but don't worry. it will be implemented in future.
-    return data_index;
-  }
-
   void produce(uintptr_t thread_index, uint32_t data_index){
     auto& td = thread_data[thread_index];
 
-    if(td.block_size_ptr - td.current_block_ptr == data_per_block) do{
-      if(td.current_block_ptr == td.block_index_ptr[0]){
-        td.current_block_ptr = td.block_index_ptr[1];
-        td.block_size_ptr = td.current_block_ptr;
-        break;
+    if constexpr(t_flwb_settings.implement_rotate){
+      if(td.block_size_ptrs[1] - td.block_index_ptrs[1] == data_per_block){
+        ring_full.produce_unsafe(ring_full_cold_data, uintptr_t(td.block_index_ptrs[1] - *blocks) / data_per_block);
+        td.block_index_ptrs[1] = blocks[ring_free.consume_unsafe(ring_free_cold_data)];
+        td.block_size_ptrs[1] = td.block_index_ptrs[1];
       }
-      ring_full.produce_unsafe(
-        ring_full_cold_data,
-        uintptr_t(td.block_index_ptr[1] - *blocks) / data_per_block
-      );
-      td.block_index_ptr[1] = blocks[ring_free.consume_unsafe(ring_free_cold_data)];
-      td.current_block_ptr = td.block_index_ptr[1];
-      td.block_size_ptr = td.current_block_ptr;
-    }while(0);
+      *td.block_size_ptrs[1] = data_index;
+      td.block_size_ptrs[1] += 1;
+    }
+    else{
+      if(td.block_size_ptr - td.current_block_ptr == data_per_block) do{
+        if(td.current_block_ptr == td.block_index_ptrs[0]){
+          td.current_block_ptr = td.block_index_ptrs[1];
+          td.block_size_ptr = td.current_block_ptr;
+          break;
+        }
+        ring_full.produce_unsafe(ring_full_cold_data, uintptr_t(td.block_index_ptrs[1] - *blocks) / data_per_block);
+        td.block_index_ptrs[1] = blocks[ring_free.consume_unsafe(ring_free_cold_data)];
+        td.current_block_ptr = td.block_index_ptrs[1];
+        td.block_size_ptr = td.current_block_ptr;
+      }while(0);
 
-    *td.block_size_ptr = data_index;
+      *td.block_size_ptr = data_index;
 
-    td.block_size_ptr += 1;
+      td.block_size_ptr += 1;
+    }
+  }
+
+  // this function takes your recently used data_index and return old data_index that not used for long time.
+  // it's like produces your data_index and consumes some other data_index that's better to use.
+  // it can be useful in RCU-like (not RCU of course) systems where you dont want to recycle data too fast.
+  // rotate can give itself when it is not motivated enough.
+  uint32_t rotate(uintptr_t thread_index, uint32_t data_index) requires (t_flwb_settings.implement_rotate) {
+    auto& td = thread_data[thread_index];
+
+    if(td.block_size_ptrs[0] == td.block_index_ptrs[0]){
+      auto p = __atomic_load_n(&ring_full.producer, __ATOMIC_SEQ_CST);
+      auto c = __atomic_load_n(&ring_full.consumer, __ATOMIC_SEQ_CST);
+
+      if((int64_t)(p - c) < (int64_t)t_max_threads){
+        return data_index;
+      }
+
+      ring_free.produce_unsafe(ring_free_cold_data, uintptr_t(td.block_index_ptrs[0] - *blocks) / data_per_block);
+      td.block_index_ptrs[0] = blocks[ring_full.consume_unsafe(ring_full_cold_data)];
+      td.block_size_ptrs[0] = td.block_index_ptrs[0] + data_per_block;
+    }
+
+    produce(thread_index, data_index);
+
+    td.block_size_ptrs[0] -= 1;
+    return *td.block_size_ptrs[0];
   }
 
   flwb_t(){
@@ -198,10 +250,17 @@ struct flwb_t{
     }
 
     for(auto i = t_max_threads; i--;){
-      thread_data[i].block_index_ptr[0] = blocks[ring_full.consume_unsafe(ring_full_cold_data)];
-      thread_data[i].current_block_ptr = thread_data[i].block_index_ptr[0];
-      thread_data[i].block_size_ptr = thread_data[i].current_block_ptr + data_per_block;
-      thread_data[i].block_index_ptr[1] = blocks[ring_free.consume_unsafe(ring_free_cold_data)];
+      thread_data[i].block_index_ptrs[0] = blocks[ring_full.consume_unsafe(ring_full_cold_data)];
+      thread_data[i].block_index_ptrs[1] = blocks[ring_free.consume_unsafe(ring_free_cold_data)];
+
+      if constexpr(t_flwb_settings.implement_rotate){
+        thread_data[i].block_size_ptrs[0] = thread_data[i].block_index_ptrs[0] + data_per_block;
+        thread_data[i].block_size_ptrs[1] = thread_data[i].block_index_ptrs[1];
+      }
+      else{
+        thread_data[i].current_block_ptr = thread_data[i].block_index_ptrs[0];
+        thread_data[i].block_size_ptr = thread_data[i].current_block_ptr + data_per_block;
+      }
     }
   }
 
